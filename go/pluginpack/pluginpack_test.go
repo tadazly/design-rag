@@ -3,11 +3,15 @@ package pluginpack
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func repositoryRoot(t *testing.T) string {
@@ -241,7 +245,8 @@ func TestWindowsGoTestStageIsIsolatedAndHasRealMCPHandshake(t *testing.T) {
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		t.Skip("Windows x64 native stage only")
 	}
-	evidence, err := Build(context.Background(), Options{ProjectRoot: repositoryRoot(t), OutputRoot: t.TempDir(), Target: "win32-x64", TestMarker: true})
+	outputRoot := t.TempDir()
+	evidence, err := Build(context.Background(), Options{ProjectRoot: repositoryRoot(t), OutputRoot: outputRoot, Target: "win32-x64", TestMarker: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +276,46 @@ func TestWindowsGoTestStageIsIsolatedAndHasRealMCPHandshake(t *testing.T) {
 	guide := string(mustRead(filepath.Join(evidence.StageRoot, "INSTALL.md")))
 	if !strings.Contains(guide, "claude plugin install "+TestPluginName+"@"+TestPluginName+"-local") || !strings.Contains(guide, "codex plugin add "+TestPluginName+"@"+TestPluginName+"-local") {
 		t.Fatalf("install guide must cover both hosts: %s", guide)
+	}
+
+	launch, err := codexMCPLaunch(pluginRoot, TestPluginName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateRoot := t.TempDir()
+	command := exec.Command(launch.Command, launch.Args...)
+	command.Dir = launch.Dir
+	command.Env = append(os.Environ(), "DESIGN_RAG_CONFIG_DIR="+filepath.Join(stateRoot, "config"), "DESIGN_RAG_DATA_DIR="+filepath.Join(stateRoot, "data"))
+	for key, value := range launch.Env {
+		command.Env = append(command.Env, key+"="+value)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	client := mcp.NewClient(&mcp.Implementation{Name: "drag-cache-replacement-test"}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: command}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	resolvedOutputRoot, err := filepath.EvalSymlinks(outputRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedPluginRoot, err := filepath.EvalSymlinks(pluginRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := resolvedPluginRoot + "-backup"
+	if !insidePlugin(resolvedOutputRoot, resolvedPluginRoot) || !insidePlugin(resolvedOutputRoot, backup) {
+		t.Fatal("cache replacement must run inside the isolated stage")
+	}
+	if err := os.Rename(resolvedPluginRoot, backup); err != nil {
+		t.Fatalf("move plugin cache while MCP is running: %v", err)
+	}
+	read, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: TestPluginName + "://skill/game-design-rag"})
+	if err != nil || read == nil || len(read.Contents) != 1 || read.Contents[0].Text != skill {
+		t.Fatalf("read the active session's Skill after cache replacement: %v", err)
 	}
 }
 

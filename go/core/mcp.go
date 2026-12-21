@@ -447,13 +447,14 @@ func NewMCPServer(service *RuntimeService) (*mcp.Server, *BackgroundIndexJob, er
 	for _, definition := range skillResources {
 		definition := definition
 		definition.URI = strings.Replace(definition.URI, "design-rag://", resourceScheme+"://", 1)
+		// Keep this session's Skill available after the host replaces the plugin files.
+		raw, err := os.ReadFile(filepath.Join(skillRoot, definition.RelativePath))
+		if err != nil {
+			return nil, nil, fmt.Errorf("无法读取 Plugin Skill 资源 %s: %w", definition.RelativePath, err)
+		}
+		text := string(raw)
 		server.AddResource(&mcp.Resource{Name: definition.Name, URI: definition.URI, Title: definition.Title, Description: definition.Description, MIMEType: "text/markdown"}, func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-			target := filepath.Join(skillRoot, definition.RelativePath)
-			raw, err := os.ReadFile(target)
-			if err != nil {
-				return nil, fmt.Errorf("无法读取 Plugin Skill 资源 %s: %w", definition.RelativePath, err)
-			}
-			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: definition.URI, MIMEType: "text/markdown", Text: string(raw)}}}, nil
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: definition.URI, MIMEType: "text/markdown", Text: text}}}, nil
 		})
 	}
 	fresh := func() error { _, err := service.ReloadConfigIfChanged(); return err }
@@ -796,6 +797,16 @@ func RunMCPServer(ctx context.Context, service *RuntimeService) error {
 		return err
 	}
 	defer jobs.Stop()
+	if runtime.GOOS == "windows" {
+		// Windows locks the current directory. Release the plugin cache after resolving paths and loading Skill resources.
+		homeDir, err := os.UserHomeDir()
+		if err == nil {
+			err = os.Chdir(homeDir)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "无法切换 MCP 工作目录：%v\n", err)
+		}
+	}
 	return server.Run(ctx, &mcp.StdioTransport{})
 }
 
